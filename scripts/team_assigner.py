@@ -9,16 +9,19 @@ class TeamAssigner:
         self.player_team_dict = {}  # {player_id: team_id}
         self.kmeans = None
         self._last_bboxes = []      # stored during _fit for use in predict
+        self._grass_colors = []     # list of (hue, sat) — one per significant background peak
 
     # ------------------------------------------------------------------
     # Grass colour measurement
     # ------------------------------------------------------------------
 
-    def _measure_grass_color(self, hsv_frame, all_bboxes):
+    def _measure_grass_colors(self, hsv_frame, all_bboxes):
         """
         Sample a 10-px strip outside each of the four sides of every bbox.
-        Pool all sampled pixels, find the dominant hue via histogram (18 bins),
-        and return (grass_hue, grass_sat, grass_val).
+        Build a hue histogram over all pooled pixels and return a list of
+        (hue, sat) for every bin that holds >= 15% of the peak bin count.
+        Saturation is the per-bin median so each stripe shade gets its own
+        reference rather than sharing a single global median.
         """
         H, W = hsv_frame.shape[:2]
         strips = []
@@ -55,19 +58,29 @@ class TeamAssigner:
                     strips.append(hsv_frame[cy1:cy2, rx1:rx2].reshape(-1, 3))
 
         if not strips:
-            return 60.0, 128.0, 128.0
+            return [(60.0, 128.0)]
 
         pool = np.concatenate(strips, axis=0).astype(np.float64)
 
-        # dominant hue via 18-bin histogram over [0, 180]
-        counts, edges = np.histogram(pool[:, 0], bins=18, range=(0, 180))
-        peak_bin = int(np.argmax(counts))
-        grass_hue = (edges[peak_bin] + edges[peak_bin + 1]) / 2.0
+        # --- hue peaks ---
+        counts_h, edges_h = np.histogram(pool[:, 0], bins=18, range=(0, 180))
+        threshold_h = 0.15 * counts_h.max()
 
-        grass_sat = float(np.median(pool[:, 1]))
-        grass_val = float(np.median(pool[:, 2]))
+        colors = []
+        for b in np.where(counts_h >= threshold_h)[0]:
+            hue_center = (edges_h[b] + edges_h[b + 1]) / 2.0
+            bin_pixels = pool[(pool[:, 0] >= edges_h[b]) & (pool[:, 0] < edges_h[b + 1])]
+            if len(bin_pixels) == 0:
+                continue
 
-        return grass_hue, grass_sat, grass_val
+            # --- saturation peaks within this hue bin ---
+            counts_s, edges_s = np.histogram(bin_pixels[:, 1], bins=16, range=(0, 256))
+            threshold_s = 0.15 * counts_s.max()
+            for bs in np.where(counts_s >= threshold_s)[0]:
+                sat_center = (edges_s[bs] + edges_s[bs + 1]) / 2.0
+                colors.append((hue_center, sat_center))
+
+        return colors if colors else [(60.0, 128.0)]
 
     # ------------------------------------------------------------------
     # Crop
@@ -94,10 +107,12 @@ class TeamAssigner:
     # Per-player colour extraction
     # ------------------------------------------------------------------
 
-    def _get_player_color(self, hsv_crop, grass_hue, grass_sat):
+    def _get_player_color(self, hsv_crop, grass_colors):
         """
-        Mask out grass-like pixels (hue within 15 of grass_hue AND
-        saturation within 40 of grass_sat). On the remaining pixels:
+        Mask out pixels that match any of the background colors.
+        Each entry in grass_colors is a (hue, sat) pair; a pixel is masked
+        if it falls within ±15 hue and ±40 saturation of any of them.
+        On the remaining pixels:
           - If mean saturation < 30: achromatic jersey → return [0, 0, mean_value].
           - Otherwise: return mean HSV of remaining pixels.
         Falls back to all crop pixels if fewer than 20 survive masking.
@@ -107,12 +122,13 @@ class TeamAssigner:
 
         pixels = hsv_crop.reshape(-1, 3).astype(np.float64)
 
-        hue_dist = np.abs(pixels[:, 0] - grass_hue)
-        # wrap-around distance on [0, 180]
-        hue_dist = np.minimum(hue_dist, 180.0 - hue_dist)
-        sat_dist = np.abs(pixels[:, 1] - grass_sat)
+        grass_mask = np.zeros(len(pixels), dtype=bool)
+        for grass_hue, grass_sat in grass_colors:
+            hue_dist = np.abs(pixels[:, 0] - grass_hue)
+            hue_dist = np.minimum(hue_dist, 180.0 - hue_dist)
+            sat_dist = np.abs(pixels[:, 1] - grass_sat)
+            grass_mask |= (hue_dist <= 15) & (sat_dist <= 40)
 
-        grass_mask = (hue_dist <= 15) & (sat_dist <= 40)
         remaining = pixels[~grass_mask]
 
         if len(remaining) < 20:
@@ -123,20 +139,31 @@ class TeamAssigner:
             # achromatic: white, black, or grey
             return np.array([0.0, 0.0, float(remaining[:, 2].mean())])
 
-        return remaining.mean(axis=0)
+        # Cluster remaining pixels by (hue, saturation) into k=3 groups,
+        # then return the mean HSV of the largest cluster. This isolates
+        # the dominant jersey colour from residual shorts, skin, and noise.
+        k = min(3, len(remaining))
+        features = remaining[:, :2] / np.array([180.0, 255.0])
+        km = KMeans(n_clusters=k, init='k-means++', n_init=5, random_state=0)
+        km.fit(features)
+        labels, counts = np.unique(km.labels_, return_counts=True)
+        dominant = remaining[km.labels_ == labels[np.argmax(counts)]]
+        return dominant.mean(axis=0)
 
     # ------------------------------------------------------------------
-    # Feature vector: [hue * (sat / 255), value]
+    # Feature vector
     # ------------------------------------------------------------------
 
     @staticmethod
     def _to_feature(color):
         """
-        2-element feature: [hue * (sat/255), value].
-        Saturated colours separate by hue; achromatic by brightness.
+        3-element feature: [h/180, s/255, v/255].
+        Normalises all three HSV channels equally so K-Means separates
+        red-vs-white (by s), similar-hue pairs like dark-blue-vs-sky-blue
+        (by h and v), and achromatic-vs-chromatic (by s).
         """
         h, s, v = color[0], color[1], color[2]
-        return np.array([h * (s / 255.0), v], dtype=np.float64)
+        return np.array([h / 180.0, s / 255.0, v / 255.0], dtype=np.float64)
 
     # ------------------------------------------------------------------
     # Fitting
@@ -144,24 +171,20 @@ class TeamAssigner:
 
     def _fit(self, hsv_frame, player_bboxes):
         self._last_bboxes = player_bboxes
-
-        grass_hue, grass_sat, grass_val = self._measure_grass_color(
-            hsv_frame, player_bboxes
-        )
+        self._grass_colors = self._measure_grass_colors(hsv_frame, player_bboxes)
 
         colors, features = [], []
         for bbox in player_bboxes:
             crop  = self._get_jersey_crop(hsv_frame, bbox)
-            color = self._get_player_color(crop, grass_hue, grass_sat)
+            color = self._get_player_color(crop, self._grass_colors)
             colors.append(color)
-            features.append(np.array([color[1], color[2]], dtype=np.float64))
+            features.append(self._to_feature(color))
 
         colors   = np.array(colors,   dtype=np.float64)
         features = np.array(features, dtype=np.float64)
         km = KMeans(n_clusters=2, init='k-means++', n_init=10, random_state=0)
         km.fit(features)
         self.kmeans = km
-        # store mean HSV per cluster so team_colors remains a 3-element HSV array
         self.team_colors = {
             1: colors[km.labels_ == 0].mean(axis=0) if np.any(km.labels_ == 0) else colors.mean(axis=0),
             2: colors[km.labels_ == 1].mean(axis=0) if np.any(km.labels_ == 1) else colors.mean(axis=0),
@@ -175,13 +198,9 @@ class TeamAssigner:
         if player_id in self.player_team_dict:
             return self.player_team_dict[player_id]
 
-        grass_hue, grass_sat, grass_val = self._measure_grass_color(
-            hsv_frame, self._last_bboxes
-        )
-
         crop    = self._get_jersey_crop(hsv_frame, bbox)
-        color   = self._get_player_color(crop, grass_hue, grass_sat)
-        feature = np.array([color[1], color[2]], dtype=np.float64)
+        color   = self._get_player_color(crop, self._grass_colors)
+        feature = self._to_feature(color)
 
         team_id = int(self.kmeans.predict(
             feature.reshape(1, -1)

@@ -23,6 +23,7 @@ build/
 # Data and models
 data/
 output/
+input/
 runs/
 *.pt
 *.pth
