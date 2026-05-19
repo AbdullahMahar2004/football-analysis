@@ -5,11 +5,11 @@ from sklearn.cluster import KMeans
 
 class TeamAssigner:
     def __init__(self):
-        self.team_colors = {}       # {1: center, 2: center}
-        self.player_team_dict = {}  # {player_id: team_id}
+        self.team_colors = {}
+        self.player_team_dict = {}
         self.kmeans = None
-        self._last_bboxes = []      # stored during _fit for use in predict
-        self._grass_colors = []     # list of (hue, sat) — one per significant background peak
+        self._last_bboxes = []
+        self._grass_colors = []
 
     # ------------------------------------------------------------------
     # Grass colour measurement
@@ -83,44 +83,19 @@ class TeamAssigner:
         return colors if colors else [(60.0, 128.0)]
 
     # ------------------------------------------------------------------
-    # Crop
-    # ------------------------------------------------------------------
-
-    def _get_jersey_crop(self, hsv_frame, bbox):
-        """Centered torso region: rows 25-65%, cols 20-80% of the bounding box."""
-        x1, y1, x2, y2 = map(int, bbox)
-        x1, y1 = max(x1, 0), max(y1, 0)
-        x2, y2 = min(x2, hsv_frame.shape[1]), min(y2, hsv_frame.shape[0])
-        h, w = y2 - y1, x2 - x1
-
-        ry1 = y1 + int(h * 0.25)
-        ry2 = y1 + int(h * 0.65)
-        rx1 = x1 + int(w * 0.20)
-        rx2 = x1 + int(w * 0.80)
-
-        crop = hsv_frame[ry1:ry2, rx1:rx2]
-        if crop.size < 10:
-            crop = hsv_frame[y1:y2, x1:x2]
-        return crop
-
-    # ------------------------------------------------------------------
     # Per-player colour extraction
     # ------------------------------------------------------------------
 
     def _get_player_color(self, hsv_crop, grass_colors):
-        """
-        Mask out pixels that match any of the background colors.
-        Each entry in grass_colors is a (hue, sat) pair; a pixel is masked
-        if it falls within ±15 hue and ±40 saturation of any of them.
-        On the remaining pixels:
-          - If mean saturation < 30: achromatic jersey → return [0, 0, mean_value].
-          - Otherwise: return mean HSV of remaining pixels.
-        Falls back to all crop pixels if fewer than 20 survive masking.
-        """
         if hsv_crop.size == 0:
             return np.zeros(3)
 
-        pixels = hsv_crop.reshape(-1, 3).astype(np.float64)
+        h, w = hsv_crop.shape[:2]
+        torso = hsv_crop[int(h * 0.15):int(h * 0.65), int(w * 0.15):int(w * 0.85)]
+        if torso.size == 0:
+            torso = hsv_crop
+
+        pixels = torso.reshape(-1, 3).astype(np.float64)
 
         grass_mask = np.zeros(len(pixels), dtype=bool)
         for grass_hue, grass_sat in grass_colors:
@@ -139,9 +114,6 @@ class TeamAssigner:
             # achromatic: white, black, or grey
             return np.array([0.0, 0.0, float(remaining[:, 2].mean())])
 
-        # Cluster remaining pixels by (hue, saturation) into k=3 groups,
-        # then return the mean HSV of the largest cluster. This isolates
-        # the dominant jersey colour from residual shorts, skin, and noise.
         k = min(3, len(remaining))
         features = remaining[:, :2] / np.array([180.0, 255.0])
         km = KMeans(n_clusters=k, init='k-means++', n_init=5, random_state=0)
@@ -156,12 +128,6 @@ class TeamAssigner:
 
     @staticmethod
     def _to_feature(color):
-        """
-        3-element feature: [h/180, s/255, v/255].
-        Normalises all three HSV channels equally so K-Means separates
-        red-vs-white (by s), similar-hue pairs like dark-blue-vs-sky-blue
-        (by h and v), and achromatic-vs-chromatic (by s).
-        """
         h, s, v = color[0], color[1], color[2]
         return np.array([h / 180.0, s / 255.0, v / 255.0], dtype=np.float64)
 
@@ -175,7 +141,8 @@ class TeamAssigner:
 
         colors, features = [], []
         for bbox in player_bboxes:
-            crop  = self._get_jersey_crop(hsv_frame, bbox)
+            x1, y1, x2, y2 = map(int, bbox)
+            crop  = hsv_frame[max(y1,0):min(y2,hsv_frame.shape[0]), max(x1,0):min(x2,hsv_frame.shape[1])]
             color = self._get_player_color(crop, self._grass_colors)
             colors.append(color)
             features.append(self._to_feature(color))
@@ -198,7 +165,8 @@ class TeamAssigner:
         if player_id in self.player_team_dict:
             return self.player_team_dict[player_id]
 
-        crop    = self._get_jersey_crop(hsv_frame, bbox)
+        x1, y1, x2, y2 = map(int, bbox)
+        crop    = hsv_frame[max(y1,0):min(y2,hsv_frame.shape[0]), max(x1,0):min(x2,hsv_frame.shape[1])]
         color   = self._get_player_color(crop, self._grass_colors)
         feature = self._to_feature(color)
 
